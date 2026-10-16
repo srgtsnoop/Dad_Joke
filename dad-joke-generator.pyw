@@ -30,10 +30,21 @@ from datetime import date
 from pathlib import Path
 
 APP_NAME = "Dad Joke of the Day"
+# Primary source: JokeAPI. "Pun,Misc" is the closest match to dad jokes; safe
+# mode plus the blacklist flags keep it office-friendly. amount=10 is the max.
+JOKEAPI_CATEGORIES = "Pun,Misc"
+API_JOKEAPI = (
+    "https://v2.jokeapi.dev/joke/{categories}"
+    "?safe-mode&lang=en&amount=10"
+    "&blacklistFlags=nsfw,religious,political,racist,sexist,explicit"
+)
+# Backup source: icanhazdadjoke.
 API_SINGLE = "https://icanhazdadjoke.com/"
 API_SEARCH = "https://icanhazdadjoke.com/search?limit=30&page={page}"
 USER_AGENT = "Dad Joke of the Day (desktop app)"
 BUFFER_TARGET = 6
+# Batches to try before deciding every joke on offer has been seen already.
+MAX_FETCH_ATTEMPTS = 4
 
 # Words that make a joke unsuitable for an office screen. Matched on whole
 # words only, so "class" no longer trips the filter for containing "ass".
@@ -330,6 +341,30 @@ def _get_json(url, timeout=5):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _parse_jokeapi(data):
+    """Turn a JokeAPI response into [{"id", "text"}]. Handles both the
+    'single' and 'twopart' joke types, and the one-joke vs. many-jokes shape."""
+    if not isinstance(data, dict) or data.get("error"):
+        return []
+    items = data["jokes"] if "jokes" in data else [data]
+    out = []
+    for r in items or []:
+        if not isinstance(r, dict) or r.get("error") or r.get("id") is None:
+            continue
+        if r.get("type") == "twopart":
+            setup = (r.get("setup") or "").strip()
+            delivery = (r.get("delivery") or "").strip()
+            if not (setup and delivery):
+                continue
+            joiner = " " if setup.endswith("?") else " ... "
+            text = setup + joiner + delivery
+        else:
+            text = (r.get("joke") or "").strip()
+        if text:
+            out.append({"id": "jokeapi:%s" % r["id"], "text": text})
+    return out
+
+
 class JokeSource:
     """Keeps a buffer of unseen, work-safe jokes topped up in the background."""
 
@@ -363,16 +398,35 @@ class JokeSource:
 
     def _fill(self, on_done):
         try:
-            jokes = self._fetch_batch()
-            fresh = [
-                j
-                for j in jokes
-                if j["id"] not in self.store.seen and work_safe(j["text"])
-            ]
+
+            def dedup(candidates, pending_ids, require_unseen):
+                picked, ids = [], set()
+                for j in candidates:
+                    jid = j["id"]
+                    if jid in ids or jid in pending_ids:
+                        continue  # already queued this batch, or already buffered
+                    if require_unseen and jid in self.store.seen:
+                        continue
+                    if not work_safe(j["text"]):
+                        continue
+                    picked.append(j)
+                    ids.add(jid)
+                return picked
+
+            fresh, jokes, pending_ids = [], [], set()
+            for _ in range(MAX_FETCH_ATTEMPTS):
+                jokes = self._fetch_batch()
+                with self.lock:
+                    pending_ids = {j["id"] for j in self.buffer}
+                fresh = dedup(jokes, pending_ids, require_unseen=True)
+                if fresh:
+                    break  # found something new; no need to ask again
             if not fresh and jokes:
-                # Everything has been seen already; allow repeats rather than
-                # leaving the user staring at an empty card.
-                fresh = [j for j in jokes if work_safe(j["text"])]
+                # Several batches in a row were all seen already; the pool is
+                # probably exhausted, so allow repeats rather than leaving the
+                # user staring at an empty card. Still never queue a joke
+                # that's already waiting in the buffer.
+                fresh = dedup(jokes, pending_ids, require_unseen=False)
             with self.lock:
                 self.buffer.extend(fresh)
                 self.offline = False
@@ -388,8 +442,25 @@ class JokeSource:
                 on_done()
 
     def _fetch_batch(self):
-        """One request fills the buffer; a second is only worth trying if the
-        server actually answered the first."""
+        """JokeAPI first; if it answers but not usefully, try the backup."""
+        try:
+            jokes = _parse_jokeapi(
+                _get_json(API_JOKEAPI.format(categories=JOKEAPI_CATEGORIES))
+            )
+            if jokes:
+                random.shuffle(jokes)
+                return jokes
+        except urllib.error.HTTPError:
+            pass  # The API replied, just not usefully — try the backup.
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise  # No route to the internet; don't burn another 5s.
+        except (ValueError, KeyError):
+            pass
+        return self._fetch_icanhaz()
+
+    def _fetch_icanhaz(self):
+        """Backup source. One request fills the buffer; a second is only worth
+        trying if the server actually answered the first."""
         try:
             data = _get_json(API_SEARCH.format(page=random.randint(1, 22)))
             results = data.get("results") or []
