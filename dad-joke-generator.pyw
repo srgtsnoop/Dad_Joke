@@ -10,8 +10,10 @@ The setup is set in a serif (the story), the punchline in a heavy sans
 (the hit), and the punchline arrives a beat late — because that pause is
 the whole art form.
 
-Only the standard library is required. Jokes come from icanhazdadjoke.com;
-if the network is unavailable the app falls back to a built-in set.
+Only the standard library is required. Jokes come from JokeAPI and
+icanhazdadjoke.com; if the network is unavailable the app falls back to a
+built-in set. The Topic menu narrows jokes to a subject (birthdays and the
+major holidays), each with its own built-in jokes so it never runs dry.
 """
 
 import json
@@ -24,7 +26,9 @@ import sys
 import threading
 import tkinter as tk
 import urllib.error
+import urllib.parse
 import urllib.request
+import zlib
 from collections import deque
 from datetime import date
 from pathlib import Path
@@ -41,6 +45,7 @@ API_JOKEAPI = (
 # Backup source: icanhazdadjoke.
 API_SINGLE = "https://icanhazdadjoke.com/"
 API_SEARCH = "https://icanhazdadjoke.com/search?limit=30&page={page}"
+API_TERM_SEARCH = "https://icanhazdadjoke.com/search?limit=30&term={term}"
 USER_AGENT = "Dad Joke of the Day (desktop app)"
 BUFFER_TARGET = 6
 # Batches to try before deciding every joke on offer has been seen already.
@@ -130,6 +135,208 @@ FALLBACK_JOKES = [
     "Why was the math book sad? It had too many problems.",
     "What do you call a bear with no teeth? A gummy bear.",
 ]
+
+
+# --------------------------------------------------------------------------
+# Subjects
+# --------------------------------------------------------------------------
+#
+# Each subject searches the online sources with its "terms", keeps only the
+# results that mention one of its "match" words, and always mixes in its own
+# built-in jokes — so a subject never runs dry, even offline.
+
+ANY_SUBJECT = "Anything"
+
+SUBJECTS = {
+    "Birthdays": {
+        "terms": ["birthday", "cake", "candles"],
+        "jokeapi": "Pun,Misc",
+        "match": [
+            "birthday", "birthdays", "cake", "cakes", "candle", "candles",
+            "balloon", "balloons", "present", "presents",
+        ],
+        "jokes": [
+            "Why did the birthday cake go to the doctor? It was feeling crumby.",
+            "What did the balloon say to the pin? Hi, buster.",
+            "What do you always get on your birthday? A year older.",
+            "Why was the birthday cake as hard as a rock? Because it was marble cake.",
+            "What did the big candle say to the little candle? I'm going out tonight.",
+            "What's the best thing to put into a birthday cake? Your teeth.",
+            "Why did the boy put his birthday cake in the freezer? He wanted to ice it.",
+            "Why are birthdays good for you? Studies show people who have the most live the longest.",
+            "What do you get a man who has everything for his birthday? A burglar alarm.",
+            "Why did the ice cream skip the birthday party? It was having a meltdown.",
+            "What do clocks do on their birthday? They take a little time off.",
+            "I'm not saying I'm old, but my birthday candles cost more than the cake.",
+            "Why did the candles go to every birthday party? They were the light of the party.",
+            "What did the birthday present say to the gift bag? You're tissue-perb.",
+        ],
+    },
+    "Easter": {
+        "terms": ["easter", "bunny", "rabbit", "egg"],
+        "jokeapi": "Pun,Misc",
+        "match": [
+            "easter", "bunny", "bunnies", "rabbit", "rabbits", "hare",
+            "egg", "eggs", "chick", "chicks", "jellybean", "jellybeans",
+        ],
+        "jokes": [
+            "Why shouldn't you tell an Easter egg a joke? It might crack up.",
+            "How does the Easter Bunny stay fit? Eggs-ercise and hare-obics.",
+            "Why did the Easter egg hide? He was a little chicken.",
+            "What kind of jewelry does the Easter Bunny wear? 14-carrot gold.",
+            "How do you know carrots are good for your eyes? Have you ever seen a rabbit wearing glasses?",
+            "What's the Easter Bunny's favorite restaurant? IHOP.",
+            "Where does the Easter Bunny get his eggs? From eggplants.",
+            "What do you call a line of rabbits walking backwards? A receding hare line.",
+            "How does the Easter Bunny keep his fur neat? With a hare brush.",
+            "What do you call a sleeping Easter egg? Eggs-hausted.",
+            "What's the Easter Bunny's favorite kind of music? Hip-hop.",
+            "Why did the Easter Bunny cross the road? Because the chicken had his eggs.",
+            "What did the egg say to the clown? You crack me up.",
+        ],
+    },
+    "4th of July": {
+        "terms": ["firework", "flag", "america"],
+        "jokeapi": "Pun,Misc",
+        "match": [
+            "july", "independence", "firework", "fireworks", "firecracker",
+            "flag", "flags", "america", "american", "patriot", "patriotic",
+            "liberty", "washington", "revere", "colonists", "yankee",
+        ],
+        "jokes": [
+            "What did one flag say to the other flag? Nothing, it just waved.",
+            "Why did the firework go to school? It wanted to be a little brighter.",
+            "Why did Paul Revere ride his horse from Boston to Lexington? Because the horse was too heavy to carry.",
+            "What would you get if you crossed George Washington with cattle feed? The Fodder of Our Country.",
+            "What did the colonists wear to the Boston Tea Party? Tea-shirts.",
+            "What's the difference between a duck and George Washington? One has a bill on his face; the other has his face on a bill.",
+            "What's a firecracker's favorite kind of music? Pop.",
+            "Did you hear about the Liberty Bell? It's not all it's cracked up to be.",
+            "What do you call an American drawing? A Yankee Doodle.",
+            "Why don't fireworks ever get lonely? They always go out with a bang.",
+            "Why does the Statue of Liberty stand in New York Harbor? Because she can't sit down.",
+            "What did one firework say to the other? Our relationship has a lot of spark.",
+        ],
+    },
+    "Halloween": {
+        "terms": ["halloween", "ghost", "skeleton", "vampire", "pumpkin"],
+        "jokeapi": "Spooky,Pun,Misc",
+        "match": [
+            "halloween", "ghost", "ghosts", "skeleton", "skeletons", "vampire",
+            "vampires", "dracula", "witch", "witches", "zombie", "zombies",
+            "pumpkin", "pumpkins", "mummy", "mummies", "monster", "monsters",
+            "graveyard", "cemetery", "spooky", "boo", "costume", "werewolf",
+        ],
+        "jokes": [
+            "What do you call a witch at the beach? A sand-witch.",
+            "Why didn't the skeleton go to the party? He had no body to go with.",
+            "What room does a ghost avoid? The living room.",
+            "How do vampires start their letters? Tomb it may concern.",
+            "What's a ghost's favorite dessert? I scream.",
+            "Why did the vampire read the newspaper? He heard it had great circulation.",
+            "What do you call a chubby pumpkin? A plumpkin.",
+            "Why are graveyards so noisy? Because of all the coffin.",
+            "What kind of music do mummies like? Wrap music.",
+            "How do you fix a cracked pumpkin? With a pumpkin patch.",
+            "What do monsters eat for lunch? Ghoul-ash.",
+            "What did the skeleton order at the restaurant? Spare ribs.",
+            "Why are ghosts bad liars? You can see right through them.",
+            "What does a panda ghost eat? Bam-BOO.",
+        ],
+    },
+    "Thanksgiving": {
+        "terms": ["turkey", "thanksgiving", "pilgrim"],
+        "jokeapi": "Pun,Misc",
+        "match": [
+            "thanksgiving", "turkey", "turkeys", "pilgrim", "pilgrims",
+            "cranberry", "cranberries", "stuffing", "stuffed", "gravy",
+            "pie", "drumstick", "drumsticks",
+        ],
+        "jokes": [
+            "Why did the turkey cross the road? It was the chicken's day off.",
+            "What sound does a turkey's phone make? Wing wing.",
+            "Why did the turkey join the band? Because it had the drumsticks.",
+            "Why was the Thanksgiving soup so expensive? It had 24 carrots.",
+            "What do you call a running turkey? Fast food.",
+            "Why did the cranberries turn red? Because they saw the turkey dressing.",
+            "What did the turkey say before it was roasted? Boy, I'm stuffed.",
+            "What's the key to a great Thanksgiving dinner? The tur-key.",
+            "Can a turkey jump higher than the Empire State Building? Yes. Buildings can't jump.",
+            "What's a pilgrim's favorite kind of music? Plymouth Rock.",
+            "If April showers bring May flowers, what do Mayflowers bring? Pilgrims.",
+            "Why did the police arrest the turkey? They suspected fowl play.",
+            "What did the turkey say to the computer? Google, google, google.",
+        ],
+    },
+    "Christmas": {
+        "terms": ["christmas", "santa", "snowman", "reindeer", "elf"],
+        "jokeapi": "Christmas,Pun,Misc",
+        "match": [
+            "christmas", "xmas", "santa", "claus", "reindeer", "rudolph",
+            "elf", "elves", "snowman", "snowmen", "sleigh", "mistletoe",
+            "ornament", "ornaments", "tinsel", "gingerbread", "chimney",
+            "stocking", "stockings", "north pole",
+        ],
+        "jokes": [
+            "What do you call an elf who sings? A wrapper.",
+            "What do snowmen eat for breakfast? Frosted Flakes.",
+            "What do you call Santa's helpers? Subordinate clauses.",
+            "Why is Santa so good at karate? He has a black belt.",
+            "What do you get if you eat Christmas decorations? Tinsel-itis.",
+            "What did the gingerbread man put on his bed? A cookie sheet.",
+            "How does Santa keep track of all the fireplaces he's visited? He keeps a chimney log.",
+            "What do reindeer hang on their Christmas trees? Horn-aments.",
+            "What do you call a broke Santa? Saint Nickel-less.",
+            "Why was the snowman looking through the carrots? He was picking his nose.",
+            "What do you call a cat on the beach at Christmas? Sandy Claws.",
+            "Why did the Christmas tree go to the barber? It needed a trim.",
+            "How do snowmen get around? They ride an icicle.",
+            "What do elves learn in school? The elf-abet.",
+        ],
+    },
+    "New Year's": {
+        "terms": ["new year", "resolution", "calendar"],
+        "jokeapi": "Pun,Misc",
+        "match": [
+            "new year", "new years", "new year's", "resolution", "resolutions",
+            "calendar", "calendars", "midnight", "countdown", "january",
+        ],
+        "jokes": [
+            "My New Year's resolution is to stop procrastinating. I'll start tomorrow.",
+            "My New Year's resolution was to read more, so I turned on the subtitles.",
+            "Why was the calendar so popular? It had a lot of dates.",
+            "What's a New Year's resolution? Something that goes in one year and out the other.",
+            "My New Year's resolution is 1920 by 1080.",
+            "On New Year's Day I told everyone I hadn't showered since last year.",
+            "Why did the calendar quit its job? Its days were numbered.",
+            "Why did the man throw his calendar away at midnight? It was out of date.",
+            "What's the best thing about New Year's resolutions? You only have to keep them for a week.",
+            "What did the clock say on New Year's Eve? Time to party, I'm all wound up.",
+            "Did you hear about the guy who kept his New Year's resolution? Neither did I.",
+        ],
+    },
+}
+SUBJECT_ORDER = [ANY_SUBJECT] + list(SUBJECTS)
+
+_SUBJECT_RE = {
+    name: re.compile(
+        r"\b(" + "|".join(re.escape(w) for w in cfg["match"]) + r")\b", re.I
+    )
+    for name, cfg in SUBJECTS.items()
+}
+
+
+def on_subject(subject, text):
+    """True when a joke actually mentions the subject."""
+    pattern = _SUBJECT_RE.get(subject)
+    return pattern is None or pattern.search(text) is not None
+
+
+def builtin_subject_jokes(subject):
+    return [
+        {"id": "topic:%08x" % zlib.crc32(text.encode("utf-8")), "text": text}
+        for text in SUBJECTS[subject]["jokes"]
+    ]
 
 
 # --------------------------------------------------------------------------
@@ -368,14 +575,25 @@ def _parse_jokeapi(data):
 class JokeSource:
     """Keeps a buffer of unseen, work-safe jokes topped up in the background."""
 
-    def __init__(self, store):
+    def __init__(self, store, subject=ANY_SUBJECT):
         self.store = store
         self.buffer = deque()
         self.lock = threading.Lock()
         self.filling = False
         self.offline = False
+        self.subject = subject if subject in SUBJECTS else ANY_SUBJECT
+        # Bumped on every subject change so a fetch that was already running
+        # for the old subject can't slip its jokes into the new one.
+        self.generation = 0
+        self._waiters = []
         self._fallback = list(FALLBACK_JOKES)
         random.shuffle(self._fallback)
+
+    def set_subject(self, subject):
+        with self.lock:
+            self.subject = subject if subject in SUBJECTS else ANY_SUBJECT
+            self.generation += 1
+            self.buffer.clear()
 
     def take(self):
         with self.lock:
@@ -388,58 +606,126 @@ class JokeSource:
             return len(self.buffer)
 
     def fill_async(self, on_done=None):
+        """Top the buffer up in the background. on_done runs once the buffer
+        holds jokes for the current subject (or the fetch has given up)."""
         with self.lock:
-            if self.filling or len(self.buffer) >= BUFFER_TARGET:
-                if on_done:
-                    on_done()
-                return
-            self.filling = True
-        threading.Thread(target=self._fill, args=(on_done,), daemon=True).start()
-
-    def _fill(self, on_done):
-        try:
-
-            def dedup(candidates, pending_ids, require_unseen):
-                picked, ids = [], set()
-                for j in candidates:
-                    jid = j["id"]
-                    if jid in ids or jid in pending_ids:
-                        continue  # already queued this batch, or already buffered
-                    if require_unseen and jid in self.store.seen:
-                        continue
-                    if not work_safe(j["text"]):
-                        continue
-                    picked.append(j)
-                    ids.add(jid)
-                return picked
-
-            fresh, jokes, pending_ids = [], [], set()
-            for _ in range(MAX_FETCH_ATTEMPTS):
-                jokes = self._fetch_batch()
-                with self.lock:
-                    pending_ids = {j["id"] for j in self.buffer}
-                fresh = dedup(jokes, pending_ids, require_unseen=True)
-                if fresh:
-                    break  # found something new; no need to ask again
-            if not fresh and jokes:
-                # Several batches in a row were all seen already; the pool is
-                # probably exhausted, so allow repeats rather than leaving the
-                # user staring at an empty card. Still never queue a joke
-                # that's already waiting in the buffer.
-                fresh = dedup(jokes, pending_ids, require_unseen=False)
-            with self.lock:
-                self.buffer.extend(fresh)
-                self.offline = False
-        except Exception:
-            with self.lock:
-                self.offline = True
-                if not self.buffer:
-                    self.buffer.extend(self._offline_jokes())
-        finally:
-            with self.lock:
-                self.filling = False
             if on_done:
-                on_done()
+                self._waiters.append(on_done)
+            if self.filling:
+                return  # the running fill will call us back
+            if len(self.buffer) >= BUFFER_TARGET:
+                waiters, self._waiters = self._waiters, []
+            else:
+                waiters = None
+                self.filling = True
+        if waiters is not None:
+            for cb in waiters:
+                cb()
+            return
+        threading.Thread(target=self._fill, daemon=True).start()
+
+    def _dedup(self, candidates, require_unseen):
+        with self.lock:
+            pending_ids = {j["id"] for j in self.buffer}
+        picked, ids = [], set()
+        for j in candidates:
+            jid = j["id"]
+            if jid in ids or jid in pending_ids:
+                continue  # already queued this batch, or already buffered
+            if require_unseen and jid in self.store.seen:
+                continue
+            if not work_safe(j["text"]):
+                continue
+            picked.append(j)
+            ids.add(jid)
+        return picked
+
+    def _fill(self):
+        with self.lock:
+            gen, subject = self.generation, self.subject
+        try:
+            if subject in SUBJECTS:
+                fresh, offline = self._collect_subject(subject)
+            else:
+                fresh, offline = self._collect_any(), False
+        except Exception:
+            fresh, offline = None, True
+
+        restart = False
+        with self.lock:
+            if gen != self.generation:
+                restart = True  # subject changed mid-fetch; discard and redo
+            else:
+                self.offline = offline
+                if fresh:
+                    self.buffer.extend(fresh)
+                elif not self.buffer and offline:
+                    self.buffer.extend(self._offline_jokes())
+                waiters, self._waiters = self._waiters, []
+                self.filling = False
+        if restart:
+            self._fill()
+            return
+        for cb in waiters:
+            cb()
+
+    def _collect_any(self):
+        fresh, jokes = [], []
+        for _ in range(MAX_FETCH_ATTEMPTS):
+            jokes = self._fetch_batch()
+            fresh = self._dedup(jokes, require_unseen=True)
+            if fresh:
+                return fresh  # found something new; no need to ask again
+        # Several batches in a row were all seen already; the pool is
+        # probably exhausted, so allow repeats rather than leaving the user
+        # staring at an empty card.
+        return self._dedup(jokes, require_unseen=False)
+
+    def _collect_subject(self, subject):
+        """Online matches for the subject plus its built-in jokes. Returns
+        (jokes, offline). Never comes back empty."""
+        online, offline = [], False
+        try:
+            online = self._search_subject(subject)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            offline = True
+        candidates = [j for j in online if on_subject(subject, j["text"])]
+        candidates += builtin_subject_jokes(subject)
+        random.shuffle(candidates)
+        fresh = self._dedup(candidates, require_unseen=True)
+        if not fresh:
+            # Every joke on this subject has been seen; start the round over.
+            fresh = self._dedup(candidates, require_unseen=False)
+        return fresh, offline
+
+    def _search_subject(self, subject):
+        """Ask both online sources for jokes on the subject. A source that
+        answers unhelpfully is skipped; no network at all raises."""
+        cfg = SUBJECTS[subject]
+        found = []
+        term = random.choice(cfg["terms"])
+        try:
+            url = API_JOKEAPI.format(categories=cfg["jokeapi"]) + (
+                "&contains=" + urllib.parse.quote(term)
+            )
+            found += _parse_jokeapi(_get_json(url))
+        except urllib.error.HTTPError:
+            pass
+        except (ValueError, KeyError):
+            pass
+        try:
+            term = random.choice(cfg["terms"])
+            data = _get_json(API_TERM_SEARCH.format(term=urllib.parse.quote(term)))
+            found += [
+                {"id": r.get("id") or r["joke"][:24], "text": r["joke"]}
+                for r in data.get("results") or []
+                if r.get("joke")
+            ]
+        except urllib.error.HTTPError:
+            pass
+        except (ValueError, KeyError):
+            pass
+        return found
 
     def _fetch_batch(self):
         """JokeAPI first; if it answers but not usefully, try the backup."""
@@ -802,7 +1088,7 @@ class JokeCard(tk.Canvas):
         steps = 9
 
         def step(i):
-            if i > steps or not self.find_withtag(self._punch_id):
+            if i > steps or not self._punch_id or not self.find_withtag(self._punch_id):
                 return
             try:
                 self.itemconfig(self._punch_id, fill=mix(start, target, i / steps))
@@ -958,7 +1244,9 @@ class App:
         self.root = root
         self.store = Store()
         self.theme = DARK if self.store.settings.get("theme") == "dark" else LIGHT
-        self.source = JokeSource(self.store)
+        self.source = JokeSource(
+            self.store, self.store.settings.get("subject", ANY_SUBJECT)
+        )
 
         self.history = []
         self.index = -1
@@ -969,7 +1257,7 @@ class App:
         self._events = queue.Queue()
 
         root.title(APP_NAME)
-        root.minsize(520, 460)
+        root.minsize(600, 460)
         root.geometry(self.store.settings.get("geometry") or "660x560")
         root.configure(bg=self.theme.bg)
         self.apply_icon(root)
@@ -1075,6 +1363,29 @@ class App:
             font=("Segoe UI", 9, "bold"),
         )
         self.saved_btn.pack(side=tk.RIGHT, padx=(0, 8))
+        self.topic_btn = PillButton(
+            header,
+            self._topic_label(),
+            self.open_topic_menu,
+            t,
+            style="ghost",
+            width=158,
+            height=28,
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.topic_btn.pack(side=tk.RIGHT, padx=(0, 8))
+        self.subject_var = tk.StringVar(value=self.source.subject)
+        self.topic_menu = tk.Menu(self.root, tearoff=0)
+        for i, name in enumerate(SUBJECT_ORDER):
+            if i == 1:
+                self.topic_menu.add_separator()
+            self.topic_menu.add_radiobutton(
+                label=name,
+                value=name,
+                variable=self.subject_var,
+                command=lambda n=name: self.choose_subject(n),
+            )
+        self._style_menu()
 
         holder = tk.Frame(self.root, bg=t.bg)
         holder.pack(fill=tk.BOTH, expand=True, padx=26, pady=(6, 4))
@@ -1172,6 +1483,7 @@ class App:
         r.bind("<Key-l>", lambda _e: self.open_saved())
         r.bind("<Key-t>", lambda _e: self.toggle_theme())
         r.bind("<Control-r>", lambda _e: self.reset_history())
+        r.bind("<Key-o>", lambda _e: self.open_topic_menu())
 
     # -- theming --------------------------------------------------------
     def toggle_theme(self):
@@ -1187,6 +1499,7 @@ class App:
         for btn in (
             self.theme_btn,
             self.saved_btn,
+            self.topic_btn,
             self.prev_btn,
             self.save_btn,
             self.copy_btn,
@@ -1195,10 +1508,48 @@ class App:
             btn.set_theme(t)
         self.theme_btn.set_text("Light" if t.name == "dark" else "Dark")
         self.card.set_theme(t)
+        self._style_menu()
         self._paint_strip()
         if self.saved_window:
             self.saved_window.destroy()
             self.open_saved()
+
+    # -- topics ---------------------------------------------------------
+    def _topic_label(self):
+        return "Topic: %s  \u25be" % self.source.subject
+
+    def _style_menu(self):
+        t = self.theme
+        self.topic_menu.configure(
+            bg=t.card,
+            fg=t.ink,
+            activebackground=t.ghost_hover,
+            activeforeground=t.ink,
+            selectcolor=t.punch,
+            font=("Segoe UI", 10),
+            bd=0,
+        )
+
+    def open_topic_menu(self):
+        btn = self.topic_btn
+        x = btn.winfo_rootx()
+        y = btn.winfo_rooty() + btn.winfo_height() + 4
+        try:
+            self.topic_menu.tk_popup(x, y)
+        finally:
+            self.topic_menu.grab_release()
+
+    def choose_subject(self, name):
+        self.subject_var.set(name)
+        if name == self.source.subject:
+            return
+        self.source.set_subject(name)
+        self.store.save_settings(subject=self.source.subject)
+        self.topic_btn.set_text(self._topic_label())
+        # Forward history belongs to the old topic; Next should fetch new jokes.
+        del self.history[self.index + 1 :]
+        self.show_toast("Topic: %s" % self.source.subject)
+        self.next_joke()
 
     # -- joke flow ------------------------------------------------------
     @property
@@ -1348,6 +1699,8 @@ class App:
         seen = len(self.store.seen)
         saved = len(self.store.saved)
         bits = [f"{seen} seen", f"{saved} saved"]
+        if self.source.subject != ANY_SUBJECT:
+            bits.insert(0, self.source.subject)
         if self.source.offline:
             bits.append("no connection — showing built-in jokes")
         bits.append("Space reveals, then moves on")
